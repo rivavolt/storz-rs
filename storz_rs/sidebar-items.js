@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["connect","connect_with_timeout","detect_model"],"mod":["device","discovery","error","http_client","manager","protocol","utils","uuids","workflow"]};
+window.SIDEBAR_ITEMS = {"fn":["connect","connect_with_timeout","detect_model"],"mod":["device","discovery","error","http_client","manager","protocol","unix_client","utils","uuids","workflow"]};
