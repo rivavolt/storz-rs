@@ -1,6 +1,7 @@
 //! HTTP client implementing [`VaporizerControl`] against a `volcano-daemon` instance, so CLIs and MCP servers can go through a daemon that holds the device's single BLE connection instead of connecting directly.
 
 use std::pin::Pin;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,27 +24,37 @@ struct StateResponse {
 pub struct HttpDevice {
     base: String,
     client: reqwest::Client,
-    model: DeviceModel,
+    model: RwLock<DeviceModel>,
 }
 
 impl HttpDevice {
-    /// Connect to a daemon at `base` (e.g. `http://watts:8814`). Fails fast if the daemon (or its device) is unreachable.
-    pub async fn connect(base: &str) -> Result<Self, StorzError> {
+    /// Build a client for a daemon at `base` (e.g. `http://watts.tail.avolt.net:8814`) without issuing a probe request up front.
+    pub fn new(base: &str) -> Result<Self, StorzError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| StorzError::Other(e.to_string()))?;
         let base = base.trim_end_matches('/').to_string();
-        let resp: StateResponse = get_json(&client, &format!("{base}/state")).await?;
         Ok(Self {
             base,
             client,
-            model: resp.model,
+            model: RwLock::new(DeviceModel::VolcanoHybrid),
         })
     }
 
+    /// Connect to a daemon at `base` (e.g. `http://watts:8814`). Fails fast if the daemon (or its device) is unreachable.
+    pub async fn connect(base: &str) -> Result<Self, StorzError> {
+        let device = Self::new(base)?;
+        let _ = device.state().await?;
+        Ok(device)
+    }
+
     async fn state(&self) -> Result<StateResponse, StorzError> {
-        get_json(&self.client, &format!("{}/state", self.base)).await
+        let resp: StateResponse = get_json(&self.client, &format!("{}/state", self.base)).await?;
+        if let Ok(mut guard) = self.model.write() {
+            *guard = resp.model;
+        }
+        Ok(resp)
     }
 
     async fn post(&self, path: &str, body: &impl Serialize) -> Result<(), StorzError> {
@@ -203,5 +214,8 @@ impl VaporizerControl for HttpDevice {
 
     fn device_model(&self) -> DeviceModel {
         self.model
+            .read()
+            .map(|g| *g)
+            .unwrap_or(DeviceModel::VolcanoHybrid)
     }
 }

@@ -38,8 +38,9 @@ async fn device(app: &App) -> Result<Arc<dyn VaporizerControl>, Error> {
     Ok(app.manager.get().await?)
 }
 
-async fn state(State(app): S) -> Result<Json<serde_json::Value>, Error> {
-    let device = device(&app).await?;
+pub(crate) async fn read_fresh_state(
+    device: &dyn VaporizerControl,
+) -> Result<storz_rs::DeviceState, storz_rs::StorzError> {
     let mut state = device.get_state().await?;
     // Notifications keep the state fresh on a held connection; explicit reads are only needed right after connect, before the first notification lands.
     if state.current_temp.is_none() || state.target_temp.is_none() {
@@ -57,7 +58,22 @@ async fn state(State(app): S) -> Result<Json<serde_json::Value>, Error> {
         let refreshed = device.get_state().await?;
         state.heater_on = refreshed.heater_on;
         state.pump_on = refreshed.pump_on;
+        state.fan_on = refreshed.fan_on;
+        state.setpoint_reached = refreshed.setpoint_reached;
     }
+    Ok(state)
+}
+
+async fn health(State(app): S) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "connected": app.manager.is_connected(),
+    }))
+}
+
+async fn state(State(app): S) -> Result<Json<serde_json::Value>, Error> {
+    let device = device(&app).await?;
+    let state = read_fresh_state(&*device).await?;
     let mut json = serde_json::to_value(&state)
         .map_err(|e| Error(storz_rs::StorzError::Other(e.to_string())))?;
     json["model"] = serde_json::to_value(device.device_model())
@@ -243,6 +259,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let router = Router::new()
+        .route("/health", get(health))
         .route("/state", get(state))
         .route("/events", get(events))
         .route("/info", get(info))

@@ -54,6 +54,8 @@ pub mod error;
 pub mod http_client;
 pub mod manager;
 pub mod protocol;
+#[cfg(all(unix, feature = "client"))]
+pub mod unix_client;
 pub mod utils;
 pub mod uuids;
 pub mod workflow;
@@ -65,6 +67,8 @@ pub use error::StorzError;
 pub use http_client::HttpDevice;
 pub use manager::DeviceManager;
 pub use protocol::{Crafty, VaporizerControl, Venty, VolcanoHybrid};
+#[cfg(all(unix, feature = "client"))]
+pub use unix_client::UnixDevice;
 pub use workflow::{Workflow, WorkflowRunner, WorkflowState, WorkflowStep};
 
 use btleplug::api::Peripheral as _;

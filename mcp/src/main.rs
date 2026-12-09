@@ -10,15 +10,17 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+#[cfg(unix)]
+use storz_rs::UnixDevice;
 use storz_rs::{HttpDevice, VaporizerControl, Workflow, WorkflowRunner, WorkflowStep};
 use tokio::sync::Mutex;
 
-/// Device access: either the lib's auto-reconnecting BLE manager, or a remote volcano-daemon holding the connection (VOLCANO_DAEMON).
+/// Device access: either the lib's auto-reconnecting BLE manager, or a remote/local volcano-daemon holding the connection (VOLCANO_DAEMON / VOLCANO_SOCKET).
 enum Backend {
     Ble(storz_rs::DeviceManager),
     Daemon {
         url: String,
-        cached: Mutex<Option<Arc<HttpDevice>>>,
+        cached: Mutex<Option<Arc<dyn VaporizerControl>>>,
     },
 }
 
@@ -46,7 +48,17 @@ impl DeviceManager {
                 if let Some(device) = guard.as_ref() {
                     return Ok(device.clone());
                 }
-                let device = Arc::new(HttpDevice::connect(url).await.map_err(err)?);
+                #[cfg(unix)]
+                if let Some(path) = url.strip_prefix("unix://").or_else(|| {
+                    (url.starts_with('/') || url.starts_with("./")).then_some(url.as_str())
+                }) {
+                    let device: Arc<dyn VaporizerControl> =
+                        Arc::new(UnixDevice::connect(path).await.map_err(err)?);
+                    *guard = Some(device.clone());
+                    return Ok(device);
+                }
+                let device: Arc<dyn VaporizerControl> =
+                    Arc::new(HttpDevice::connect(url).await.map_err(err)?);
                 *guard = Some(device.clone());
                 Ok(device)
             }
@@ -80,6 +92,20 @@ struct FillArgs {
 struct BrightnessArgs {
     /// Display brightness, 0-100
     value: u16,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConfigArgs {
+    /// Display brightness (0-100)
+    brightness: Option<u16>,
+    /// Setpoint-reached alert (Volcano: pump pulse; Venty/Veazy: vibration)
+    setpoint_alert: Option<bool>,
+    /// Keep display lit while cooling (Volcano)
+    display_on_cooling: Option<bool>,
+    /// Auto-shutoff time in seconds
+    shutoff_seconds: Option<u16>,
+    /// Temperature display unit: "celsius" or "fahrenheit"
+    unit: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -292,6 +318,59 @@ impl VolcanoServer {
         let device = self.manager.get().await?;
         device.set_brightness(args.value).await.map_err(err)?;
         Ok(ok(format!("brightness {}", args.value)))
+    }
+
+    #[tool(
+        description = "Get the device's current settings: display brightness, setpoint-reached alert (vibration), display-on-cooling, auto-shutoff time, and temperature unit."
+    )]
+    async fn get_config(&self) -> Result<CallToolResult, McpError> {
+        let device = self.manager.get().await?;
+        let s = device.get_settings().await.map_err(err)?;
+        let json = serde_json::json!({
+            "brightness": s.brightness,
+            "setpoint_alert": s.vibration,
+            "display_on_cooling": s.display_on_cooling,
+            "shutoff_seconds": s.shutoff_seconds,
+            "unit": if s.is_celsius { "celsius" } else { "fahrenheit" },
+            "is_celsius": s.is_celsius,
+        });
+        Ok(ok(json.to_string()))
+    }
+
+    #[tool(
+        description = "Update one or more device settings (brightness, setpoint_alert, display_on_cooling, shutoff_seconds, unit) and return the updated config."
+    )]
+    async fn set_config(
+        &self,
+        Parameters(args): Parameters<ConfigArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let device = self.manager.get().await?;
+        if let Some(v) = args.brightness {
+            device.set_brightness(v).await.map_err(err)?;
+        }
+        if let Some(on) = args.setpoint_alert {
+            device.set_vibration(on).await.map_err(err)?;
+        }
+        if let Some(on) = args.display_on_cooling {
+            device.set_display_on_cooling(on).await.map_err(err)?;
+        }
+        if let Some(secs) = args.shutoff_seconds {
+            device.set_shutoff_time(secs).await.map_err(err)?;
+        }
+        if let Some(u) = &args.unit {
+            let is_celsius = match u.trim().to_ascii_lowercase().as_str() {
+                "c" | "celsius" => true,
+                "f" | "fahrenheit" => false,
+                other => {
+                    return Err(McpError::invalid_params(
+                        format!("unit must be celsius or fahrenheit, got {other:?}"),
+                        None,
+                    ));
+                }
+            };
+            device.set_temperature_unit(is_celsius).await.map_err(err)?;
+        }
+        self.get_config().await
     }
 }
 

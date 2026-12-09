@@ -91,12 +91,16 @@ async fn watch(
 }
 
 async fn dispatch(manager: &DeviceManager, op: &str, req: &Value) -> Result<Value, String> {
+    if op == "health" {
+        return Ok(json!({"ok": true, "connected": manager.is_connected()}));
+    }
+
     let device = manager.get().await.map_err(|e| e.to_string())?;
     let err = |e: storz_rs::StorzError| e.to_string();
 
     match op {
         "state" => {
-            let state = device.get_state().await.map_err(err)?;
+            let state = crate::read_fresh_state(&*device).await.map_err(err)?;
             let mut v = event_line(&state, &device.device_model().to_string());
             v["ok"] = json!(true);
             Ok(v)
