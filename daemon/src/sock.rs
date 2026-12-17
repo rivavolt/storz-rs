@@ -53,7 +53,7 @@ async fn handle(manager: Arc<DeviceManager>, stream: UnixStream) {
         let op = req["op"].as_str().unwrap_or("");
 
         if op == "watch" {
-            match watch(&manager, &mut write).await {
+            match watch(&manager, &mut lines, &mut write).await {
                 Ok(()) => {}
                 Err(e) => warn!("watch stream ended: {e}"),
             }
@@ -75,19 +75,36 @@ async fn reply(write: &mut (impl AsyncWriteExt + Unpin), v: Value) -> std::io::R
 
 async fn watch(
     manager: &DeviceManager,
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     write: &mut (impl AsyncWriteExt + Unpin),
 ) -> anyhow::Result<()> {
     let device = manager.get().await?;
     let model = device.device_model().to_string();
-    // Seed the subscriber with the current state so a rule engine starting mid-session has a value immediately.
+    // Subscribe before reading the seed snapshot so a transition between the two cannot be skipped.
+    let mut stream = device.subscribe_state().await?;
+    let mut last_sent = None;
     if let Ok(state) = device.get_state().await {
         reply(write, event_line(&state, &model)).await?;
+        last_sent = Some(state);
     }
-    let mut stream = device.subscribe_state().await?;
-    while let Some(state) = stream.next().await {
-        reply(write, event_line(&state, &model)).await?;
+    loop {
+        tokio::select! {
+            client = lines.next_line() => match client {
+                Ok(None) | Err(_) => return Ok(()),
+                Ok(Some(_)) => {}
+            },
+            item = stream.next() => match item {
+                Some(state) => {
+                    if last_sent.as_ref() == Some(&state) {
+                        continue;
+                    }
+                    reply(write, event_line(&state, &model)).await?;
+                    last_sent = Some(state);
+                }
+                None => return Ok(()),
+            }
+        }
     }
-    Ok(())
 }
 
 async fn dispatch(manager: &DeviceManager, op: &str, req: &Value) -> Result<Value, String> {
@@ -96,73 +113,98 @@ async fn dispatch(manager: &DeviceManager, op: &str, req: &Value) -> Result<Valu
     }
 
     let device = manager.get().await.map_err(|e| e.to_string())?;
-    let err = |e: storz_rs::StorzError| e.to_string();
-
-    match op {
-        "state" => {
-            let state = crate::read_fresh_state(&*device).await.map_err(err)?;
-            let mut v = event_line(&state, &device.device_model().to_string());
-            v["ok"] = json!(true);
-            Ok(v)
-        }
-        "info" => {
-            let info = device.get_device_info().await.map_err(err)?;
-            Ok(json!({"ok": true, "info": info}))
-        }
-        "set-temp" => {
-            let celsius = req["celsius"].as_f64().ok_or("missing celsius")? as f32;
-            device.set_target_temperature(celsius).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "heater" => {
-            let on = req["on"].as_bool().ok_or("missing on")?;
-            if on {
-                device.heater_on().await
-            } else {
-                device.heater_off().await
+    let run = async {
+        match op {
+            "state" => {
+                let state = crate::read_fresh_state(&*device).await?;
+                let mut v = event_line(&state, &device.device_model().to_string());
+                v["ok"] = json!(true);
+                Ok(v)
             }
-            .map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "pump" => {
-            let on = req["on"].as_bool().ok_or("missing on")?;
-            if on {
-                device.pump_on().await
-            } else {
-                device.pump_off().await
+            "info" => {
+                let info = device.get_device_info().await?;
+                Ok(json!({"ok": true, "info": info}))
             }
-            .map_err(err)?;
-            Ok(json!({"ok": true}))
+            "set-temp" => {
+                let celsius = req["celsius"]
+                    .as_f64()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing celsius".into()))?
+                    as f32;
+                device.set_target_temperature(celsius).await?;
+                Ok(json!({"ok": true}))
+            }
+            "heater" => {
+                let on = req["on"]
+                    .as_bool()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing on".into()))?;
+                if on {
+                    device.heater_on().await?
+                } else {
+                    device.heater_off().await?
+                }
+                Ok(json!({"ok": true}))
+            }
+            "pump" => {
+                let on = req["on"]
+                    .as_bool()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing on".into()))?;
+                if on {
+                    device.pump_on().await?
+                } else {
+                    device.pump_off().await?
+                }
+                Ok(json!({"ok": true}))
+            }
+            "brightness" => {
+                let value = req["value"]
+                    .as_u64()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing value".into()))?
+                    as u16;
+                device.set_brightness(value).await?;
+                Ok(json!({"ok": true}))
+            }
+            "vibration" => {
+                let on = req["on"]
+                    .as_bool()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing on".into()))?;
+                device.set_vibration(on).await?;
+                Ok(json!({"ok": true}))
+            }
+            "shutoff" => {
+                let seconds = req["seconds"]
+                    .as_u64()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing seconds".into()))?
+                    as u16;
+                device.set_shutoff_time(seconds).await?;
+                Ok(json!({"ok": true}))
+            }
+            "config" => {
+                let settings = device.get_settings().await?;
+                Ok(json!({"ok": true, "config": settings}))
+            }
+            "display-on-cooling" => {
+                let on = req["on"]
+                    .as_bool()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing on".into()))?;
+                device.set_display_on_cooling(on).await?;
+                Ok(json!({"ok": true}))
+            }
+            "unit" => {
+                let celsius = req["celsius"]
+                    .as_bool()
+                    .ok_or_else(|| storz_rs::StorzError::Other("missing celsius".into()))?;
+                device.set_temperature_unit(celsius).await?;
+                Ok(json!({"ok": true}))
+            }
+            other => Err(storz_rs::StorzError::Other(format!("unknown op {other:?}"))),
         }
-        "brightness" => {
-            let value = req["value"].as_u64().ok_or("missing value")? as u16;
-            device.set_brightness(value).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "vibration" => {
-            let on = req["on"].as_bool().ok_or("missing on")?;
-            device.set_vibration(on).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "shutoff" => {
-            let seconds = req["seconds"].as_u64().ok_or("missing seconds")? as u16;
-            device.set_shutoff_time(seconds).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "config" => {
-            let settings = device.get_settings().await.map_err(err)?;
-            Ok(json!({"ok": true, "config": settings}))
-        }
-        "display-on-cooling" => {
-            let on = req["on"].as_bool().ok_or("missing on")?;
-            device.set_display_on_cooling(on).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        "unit" => {
-            let celsius = req["celsius"].as_bool().ok_or("missing celsius")?;
-            device.set_temperature_unit(celsius).await.map_err(err)?;
-            Ok(json!({"ok": true}))
-        }
-        other => Err(format!("unknown op {other:?}")),
     }
+    .await;
+
+    if let Err(ref err) = run {
+        if crate::is_link_error(err) {
+            manager.invalidate(&device).await;
+        }
+    }
+    run.map_err(|e| e.to_string())
 }

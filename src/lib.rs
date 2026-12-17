@@ -131,22 +131,32 @@ pub async fn detect_model(peripheral: &Peripheral) -> Option<DeviceModel> {
 pub async fn connect(peripheral: Peripheral) -> Result<Box<dyn VaporizerControl>, StorzError> {
     info!("Connecting to peripheral…");
     peripheral.connect().await?;
-    peripheral.discover_services().await?;
-    debug!("Services discovered");
+    let init = async {
+        peripheral.discover_services().await?;
+        debug!("Services discovered");
 
-    let model = detect_model(&peripheral).await.unwrap_or_else(|| {
-        debug!("Could not auto-detect model, defaulting to Venty");
-        DeviceModel::Venty
-    });
-    info!("Detected device model: {model}");
+        let model = detect_model(&peripheral).await.unwrap_or_else(|| {
+            debug!("Could not auto-detect model, defaulting to Venty");
+            DeviceModel::Venty
+        });
+        info!("Detected device model: {model}");
 
-    let controller: Box<dyn VaporizerControl> = match model {
-        DeviceModel::VolcanoHybrid => Box::new(VolcanoHybrid::new(peripheral).await?),
-        DeviceModel::Venty | DeviceModel::Veazy => Box::new(Venty::new(peripheral, model).await?),
-        DeviceModel::Crafty => Box::new(Crafty::new(peripheral).await?),
-    };
+        let controller: Box<dyn VaporizerControl> = match model {
+            DeviceModel::VolcanoHybrid => Box::new(VolcanoHybrid::new(peripheral.clone()).await?),
+            DeviceModel::Venty | DeviceModel::Veazy => {
+                Box::new(Venty::new(peripheral.clone(), model).await?)
+            }
+            DeviceModel::Crafty => Box::new(Crafty::new(peripheral.clone()).await?),
+        };
 
-    Ok(controller)
+        Ok(controller)
+    }
+    .await;
+
+    if init.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+    }
+    init
 }
 
 /// Connect to a peripheral with a timeout.
@@ -173,7 +183,12 @@ pub async fn connect_with_timeout(
     peripheral: Peripheral,
     timeout: Duration,
 ) -> Result<Box<dyn VaporizerControl>, StorzError> {
-    tokio::time::timeout(timeout, connect(peripheral))
-        .await
-        .map_err(|_| StorzError::Timeout)?
+    match tokio::time::timeout(timeout, connect(peripheral.clone())).await {
+        Ok(res) => res,
+        Err(_) => {
+            // Cancel BlueZ's pending Connect call so immediate retries do not stall on In Progress.
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            Err(StorzError::Timeout)
+        }
+    }
 }

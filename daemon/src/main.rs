@@ -34,8 +34,30 @@ impl From<storz_rs::StorzError> for Error {
     }
 }
 
-async fn device(app: &App) -> Result<Arc<dyn VaporizerControl>, Error> {
-    Ok(app.manager.get().await?)
+pub(crate) fn is_link_error(err: &storz_rs::StorzError) -> bool {
+    matches!(
+        err,
+        storz_rs::StorzError::Bluetooth(_)
+            | storz_rs::StorzError::Timeout
+            | storz_rs::StorzError::NotConnected
+    )
+}
+
+async fn with_device<T, F, Fut>(app: &App, f: F) -> Result<T, Error>
+where
+    F: FnOnce(Arc<dyn VaporizerControl>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, storz_rs::StorzError>>,
+{
+    let device = app.manager.get().await?;
+    match f(device.clone()).await {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if is_link_error(&err) {
+                app.manager.invalidate(&device).await;
+            }
+            Err(Error(err))
+        }
+    }
 }
 
 pub(crate) async fn read_fresh_state(
@@ -72,11 +94,14 @@ async fn health(State(app): S) -> Json<serde_json::Value> {
 }
 
 async fn state(State(app): S) -> Result<Json<serde_json::Value>, Error> {
-    let device = device(&app).await?;
-    let state = read_fresh_state(&*device).await?;
+    let (model, state) = with_device(&app, |device| async move {
+        let state = read_fresh_state(&*device).await?;
+        Ok((device.device_model(), state))
+    })
+    .await?;
     let mut json = serde_json::to_value(&state)
         .map_err(|e| Error(storz_rs::StorzError::Other(e.to_string())))?;
-    json["model"] = serde_json::to_value(device.device_model())
+    json["model"] = serde_json::to_value(model)
         .map_err(|e| Error(storz_rs::StorzError::Other(e.to_string())))?;
     Ok(Json(json))
 }
@@ -84,25 +109,30 @@ async fn state(State(app): S) -> Result<Json<serde_json::Value>, Error> {
 async fn events(
     State(app): S,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, Error> {
-    let device = device(&app).await?;
-    let stream = device
-        .subscribe_state()
+    let stream = with_device(&app, |device| async move { device.subscribe_state().await })
         .await?
         .map(|state| Ok(Event::default().json_data(&state).unwrap_or_default()));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn config(State(app): S) -> Result<Json<storz_rs::DeviceSettings>, Error> {
-    Ok(Json(device(&app).await?.get_settings().await?))
+    Ok(Json(
+        with_device(&app, |device| async move { device.get_settings().await }).await?,
+    ))
 }
 
 async fn display_on_cooling(State(app): S, Json(body): Json<OnBody>) -> Result<StatusCode, Error> {
-    device(&app).await?.set_display_on_cooling(body.on).await?;
+    with_device(&app, |device| async move {
+        device.set_display_on_cooling(body.on).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn info(State(app): S) -> Result<Json<storz_rs::DeviceInfo>, Error> {
-    Ok(Json(device(&app).await?.get_device_info().await?))
+    Ok(Json(
+        with_device(&app, |device| async move { device.get_device_info().await }).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -111,10 +141,10 @@ struct TempBody {
 }
 
 async fn target_temp(State(app): S, Json(body): Json<TempBody>) -> Result<StatusCode, Error> {
-    device(&app)
-        .await?
-        .set_target_temperature(body.celsius)
-        .await?;
+    with_device(&app, |device| async move {
+        device.set_target_temperature(body.celsius).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -124,27 +154,35 @@ struct OnBody {
 }
 
 async fn heater(State(app): S, Json(body): Json<OnBody>) -> Result<StatusCode, Error> {
-    let device = device(&app).await?;
-    if body.on {
-        device.heater_on().await?
-    } else {
-        device.heater_off().await?
-    }
+    with_device(&app, |device| async move {
+        if body.on {
+            device.heater_on().await
+        } else {
+            device.heater_off().await
+        }
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pump(State(app): S, Json(body): Json<OnBody>) -> Result<StatusCode, Error> {
-    let device = device(&app).await?;
-    if body.on {
-        device.pump_on().await?
-    } else {
-        device.pump_off().await?
-    }
+    with_device(&app, |device| async move {
+        if body.on {
+            device.pump_on().await
+        } else {
+            device.pump_off().await
+        }
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn vibration(State(app): S, Json(body): Json<OnBody>) -> Result<StatusCode, Error> {
-    device(&app).await?.set_vibration(body.on).await?;
+    with_device(
+        &app,
+        |device| async move { device.set_vibration(body.on).await },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -154,7 +192,10 @@ struct ValueBody {
 }
 
 async fn brightness(State(app): S, Json(body): Json<ValueBody>) -> Result<StatusCode, Error> {
-    device(&app).await?.set_brightness(body.value).await?;
+    with_device(&app, |device| async move {
+        device.set_brightness(body.value).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -164,7 +205,10 @@ struct SecondsBody {
 }
 
 async fn shutoff_time(State(app): S, Json(body): Json<SecondsBody>) -> Result<StatusCode, Error> {
-    device(&app).await?.set_shutoff_time(body.seconds).await?;
+    with_device(&app, |device| async move {
+        device.set_shutoff_time(body.seconds).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -174,16 +218,15 @@ struct UnitBody {
 }
 
 async fn unit(State(app): S, Json(body): Json<UnitBody>) -> Result<StatusCode, Error> {
-    device(&app)
-        .await?
-        .set_temperature_unit(body.celsius)
-        .await?;
+    with_device(&app, |device| async move {
+        device.set_temperature_unit(body.celsius).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Tie the display to heater activity: light it at `on_brightness` while the heater runs, dark otherwise. Follows the connection through reconnects without spinning when Bluetooth is unavailable.
 async fn display_automation(app: Arc<App>, on_brightness: u16) {
-    use futures::StreamExt;
     const RETRY_DELAY: Duration = Duration::from_secs(2);
 
     let mut last: Option<bool> = None;
@@ -203,17 +246,33 @@ async fn display_automation(app: Arc<App>, on_brightness: u16) {
             }
         };
         if let Ok(state) = device.get_state().await {
-            apply_display(&*device, &mut last, state.heater_on, on_brightness).await;
+            apply_display(
+                &app.manager,
+                &device,
+                &mut last,
+                state.heater_on,
+                on_brightness,
+            )
+            .await;
         }
         while let Some(state) = stream.next().await {
-            apply_display(&*device, &mut last, state.heater_on, on_brightness).await;
+            apply_display(
+                &app.manager,
+                &device,
+                &mut last,
+                state.heater_on,
+                on_brightness,
+            )
+            .await;
         }
+        last = None;
         info!("display automation: state stream ended, re-subscribing");
     }
 }
 
 async fn apply_display(
-    device: &dyn VaporizerControl,
+    manager: &DeviceManager,
+    device: &Arc<dyn VaporizerControl>,
     last: &mut Option<bool>,
     heater_on: bool,
     on_brightness: u16,
@@ -227,7 +286,12 @@ async fn apply_display(
             info!("display automation: heater {heater_on} -> brightness {value}");
             *last = Some(heater_on);
         }
-        Err(e) => info!("display automation: brightness write failed: {e}"),
+        Err(e) => {
+            info!("display automation: brightness write failed: {e}");
+            if is_link_error(&e) {
+                manager.invalidate(device).await;
+            }
+        }
     }
 }
 

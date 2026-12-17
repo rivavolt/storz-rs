@@ -1489,6 +1489,8 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "btleplug",
+ "dbus",
+ "dbus-tokio",
  "futures",
  "reqwest",
  "serde",
