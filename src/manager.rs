@@ -245,12 +245,11 @@ mod linux_watch {
 
     use dbus::Message;
     use dbus::arg::prop_cast;
-    use dbus::channel::Token;
     use dbus::message::{MatchRule, SignalArgs};
-    use dbus::nonblock::SyncConnection;
     use dbus::nonblock::stdintf::org_freedesktop_dbus::{
         ObjectManagerInterfacesRemoved, PropertiesPropertiesChanged,
     };
+    use dbus::nonblock::{MsgMatch, SyncConnection};
     use dbus::strings::{BusName, Path};
     use tokio::sync::{mpsc, watch};
     use tracing::warn;
@@ -308,21 +307,22 @@ mod linux_watch {
     pub(super) struct DisconnectWatch {
         conn: Arc<SyncConnection>,
         bus_closed: watch::Receiver<bool>,
-        tokens: Vec<Token>,
+        // Hold the MsgMatch handles, not only their tokens: SyncConnection retains only a Weak<MatchInner>, so dropping a MsgMatch destroys its callback and closes tx immediately.
+        matches: Vec<MsgMatch>,
         rx: mpsc::UnboundedReceiver<String>,
     }
 
     impl Drop for DisconnectWatch {
         fn drop(&mut self) {
-            if self.tokens.is_empty() {
+            if self.matches.is_empty() {
                 return;
             }
             let conn = self.conn.clone();
-            let tokens = std::mem::take(&mut self.tokens);
+            let matches = std::mem::take(&mut self.matches);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    for token in tokens {
-                        let _ = conn.remove_match(token).await;
+                    for matched in matches {
+                        let _ = conn.remove_match(matched.token()).await;
                     }
                 });
             }
@@ -368,7 +368,7 @@ mod linux_watch {
             let mut this = Self {
                 conn: conn.clone(),
                 bus_closed,
-                tokens: Vec::with_capacity(rules.len()),
+                matches: Vec::with_capacity(rules.len()),
                 rx,
             };
 
@@ -386,9 +386,9 @@ mod linux_watch {
                     if let Some(reason) = disconnect_reason(&msg, &adapter_path, &device_path) {
                         let _ = tx.send(reason);
                     }
-                    !tx.is_closed()
+                    true
                 });
-                this.tokens.push(matched.token());
+                this.matches.push(matched);
             }
 
             Ok(this)
@@ -418,8 +418,8 @@ mod linux_watch {
         }
 
         pub(super) async fn cleanup(mut self) {
-            for token in std::mem::take(&mut self.tokens) {
-                let _ = self.conn.remove_match(token).await;
+            for matched in std::mem::take(&mut self.matches) {
+                let _ = self.conn.remove_match(matched.token()).await;
             }
         }
     }
@@ -603,6 +603,27 @@ mod linux_watch {
                 .unwrap()
                 .append2("org.bluez.Reason.Timeout", "Connection Timeout");
             assert!(disconnect_reason(&msg, ADAPTER, DEVICE).is_some());
+        }
+
+        #[tokio::test]
+        async fn disconnect_watch_keeps_callbacks_alive() {
+            let Ok(bus) = SystemBus::connect() else {
+                return;
+            };
+            let (conn, closed) = bus.handle();
+            let mut watch = DisconnectWatch::start(conn, closed, "hci0/dev_CC_1E_79_49_ED_47")
+                .await
+                .expect("DisconnectWatch::start");
+            let early = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                watch.next_disconnect(),
+            )
+            .await;
+            assert!(
+                early.is_err(),
+                "watcher closed or fired without a disconnect signal: {early:?}"
+            );
+            watch.cleanup().await;
         }
     }
 }
